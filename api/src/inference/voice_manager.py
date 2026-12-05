@@ -6,6 +6,7 @@ import torch
 
 from ..core import paths
 from ..core.config import settings
+from .extra_models import extra_model
 
 
 class VoiceManager:
@@ -45,6 +46,9 @@ class VoiceManager:
         """
         if voice_name in self._transient:
             return self._transient[voice_name]
+        spec = extra_model(voice_name)
+        if spec is not None:
+            return spec.voice
         return await paths.get_voice_path(voice_name)
 
     async def load_voice(
@@ -77,7 +81,7 @@ class VoiceManager:
         Returns:
             List of voice names
         """
-        return await paths.list_voices()
+        return sorted(set(await paths.list_voices()) | set(settings.extra_models))
 
     def cache_info(self) -> Dict[str, int]:
         """Get cache statistics.

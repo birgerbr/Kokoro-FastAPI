@@ -11,12 +11,19 @@ import numpy as np
 import torch
 from kokoro import KModel, KPipeline
 from loguru import logger
+from misaki.espeak import EspeakG2P
 
 from ..core import paths
 from ..core.config import settings
 from ..core.model_config import model_config
 from ..structures.schemas import WordTimestamp
 from .base import AudioChunk, BaseModelBackend
+from .extra_models import (
+    ReplacingEspeakG2P,
+    extra_model,
+    gain_factor,
+    load_weights_strictly,
+)
 
 # Distinct voices and mixes held in memory; each is about half a megabyte
 VOICE_CACHE_SIZE = 64
@@ -26,7 +33,7 @@ _ESPEAK_TS_SCALE = (
 )  # pred_dur unit -> seconds (matches KPipeline.join_timestamps)
 
 
-def _espeak_word_timestamps(graphemes, phonemes, pred_dur, g2p=None):
+def _espeak_word_timestamps(graphemes, phonemes, pred_dur, g2p=None, vocab=None):
     """Derive word timestamps for espeak-based (non-English) pipelines.
 
     KPipeline attaches timed tokens only for English (misaki G2P) voices, but
@@ -35,13 +42,21 @@ def _espeak_word_timestamps(graphemes, phonemes, pred_dur, g2p=None):
     pred_dur[1 + i] covers phonemes[i], so summing per-character durations and
     splitting at the phoneme string's spaces yields exact word times.
 
+    KModel drops each phoneme its vocab lacks before predicting, so such a
+    phoneme has no duration. Given the model's `vocab`, those are skipped here;
+    counted, they would shift every word after them.
+
     Words espeak expands into several spoken words (numbers, some
     abbreviations) are reconciled by re-phonemizing per word via `g2p`; if the
     counts still disagree, returns None so the caller emits no timestamps and
     clients can fall back to their own handling.
     """
     try:
-        if pred_dur is None or not phonemes or len(pred_dur) < len(phonemes) + 1:
+        if pred_dur is None or not phonemes:
+            return None
+        if vocab is not None:
+            phonemes = "".join(p for p in phonemes if p in vocab)
+        if not phonemes or len(pred_dur) < len(phonemes) + 1:
             return None
         words = graphemes.split()
         if not words:
@@ -117,6 +132,10 @@ class KokoroV1(BaseModelBackend):
         self._device = settings.get_device()
         self._model: Optional[KModel] = None
         self._pipelines: Dict[str, KPipeline] = {}  # Store pipelines by lang_code
+        self._config_path: Optional[str] = None  # the stock model's config.json
+        # Extra models' pipelines by voice name, each holding its own KModel
+        self._extra_pipelines: Dict[str, KPipeline] = {}
+        self._extra_lock = threading.Lock()  # one extra model loads at a time
         self._voice_cache: OrderedDict[str, torch.Tensor] = (
             OrderedDict()
         )  # LRU of voice tensors by path
@@ -177,6 +196,7 @@ class KokoroV1(BaseModelBackend):
             if not await aiofiles.os.path.exists(config_path):
                 raise RuntimeError(f"Config file not found: {config_path}")
 
+            self._config_path = config_path
             logger.info(f"Loading Kokoro model on {self._device}")
             logger.info(f"Config path: {config_path}")
             logger.info(f"Model path: {model_path}")
@@ -224,6 +244,58 @@ class KokoroV1(BaseModelBackend):
                 device=self._device,
             )
         return self._pipelines[lang_code]
+
+    def _load_extra_pipeline(self, voice_name: str) -> KPipeline:
+        """Load an extra model and its pipeline, once, in a worker thread."""
+        with self._extra_lock:
+            if voice_name in self._extra_pipelines:
+                return self._extra_pipelines[voice_name]
+            spec = extra_model(voice_name)
+            config_path = spec.config or self._config_path
+            logger.info(
+                f"Loading extra model for voice '{voice_name}' "
+                f"({spec.language}) from {spec.weights}"
+            )
+            model = KModel(
+                repo_id=settings.model_repo_id, config=config_path, model=spec.weights
+            )
+            # KModel's loader skips keys that do not fit without a word; load
+            # again strictly so a mismatched file is an error, not noise
+            load_weights_strictly(model, spec.weights)
+            model = model.eval()
+            if self._device == "cuda":
+                model = model.cuda()
+            elif self._device == "mps":
+                model = model.to(torch.device("mps"))
+            else:
+                model = model.cpu()
+            # Any espeak lang_code builds the espeak code path (sentence
+            # chunking, phonemes straight to the model); its G2P is replaced
+            pipeline = KPipeline(
+                lang_code="e",
+                repo_id=settings.model_repo_id,
+                model=model,
+                device=self._device,
+            )
+            pipeline.g2p = ReplacingEspeakG2P(spec.language, spec.phoneme_replacements)
+            self._extra_pipelines[voice_name] = pipeline
+            return pipeline
+
+    async def _select_pipeline(
+        self, voice_name: str, lang_code: str
+    ) -> Tuple[KPipeline, KModel, float]:
+        """The pipeline, model and gain a voice speaks with.
+
+        An extra model's voice picks its own pipeline whatever the lang_code,
+        since its language is part of the model.
+        """
+        spec = extra_model(voice_name)
+        if spec is None:
+            return self._get_pipeline(lang_code), self._model, 1.0
+        pipeline = self._extra_pipelines.get(voice_name)
+        if pipeline is None:
+            pipeline = await asyncio.to_thread(self._load_extra_pipeline, voice_name)
+        return pipeline, pipeline.model, gain_factor(spec)
 
     async def generate_from_tokens(
         self,
@@ -290,20 +362,23 @@ class KokoroV1(BaseModelBackend):
             else:  # voice name is default/fallback
                 pipeline_lang_code = voice_name[0].lower()
 
-            pipeline = self._get_pipeline(pipeline_lang_code)
+            pipeline, model, gain = await self._select_pipeline(
+                voice_name, pipeline_lang_code
+            )
 
             logger.debug(
                 f"Generating audio from tokens with lang_code '{pipeline_lang_code}': '{tokens[:100]}{'...' if len(tokens) > 100 else ''}'"
             )
             async for result in self._iterate_off_loop(
                 pipeline.generate_from_tokens(
-                    tokens=tokens, voice=voice_pack, speed=speed, model=self._model
+                    tokens=tokens, voice=voice_pack, speed=speed, model=model
                 )
             ):
                 if result.audio is not None:
                     logger.debug(f"Got audio chunk with shape: {result.audio.shape}")
                     yielded = True
-                    yield result.audio.numpy()
+                    audio = result.audio.numpy()
+                    yield audio * gain if gain != 1.0 else audio
                 else:
                     logger.warning("No audio in chunk")
 
@@ -392,13 +467,15 @@ class KokoroV1(BaseModelBackend):
                     else voice_name[0].lower()
                 )
             )
-            pipeline = self._get_pipeline(pipeline_lang_code)
+            pipeline, model, gain = await self._select_pipeline(
+                voice_name, pipeline_lang_code
+            )
 
             logger.debug(
                 f"Generating audio for text with lang_code '{pipeline_lang_code}': '{text[:100]}{'...' if len(text) > 100 else ''}'"
             )
             async for result in self._iterate_off_loop(
-                pipeline(text, voice=voice_pack, speed=speed, model=self._model)
+                pipeline(text, voice=voice_pack, speed=speed, model=model)
             ):
                 if result.audio is not None:
                     logger.debug(f"Got audio chunk with shape: {result.audio.shape}")
@@ -451,7 +528,7 @@ class KokoroV1(BaseModelBackend):
                     elif (
                         return_timestamps
                         and result.phonemes
-                        and type(getattr(pipeline, "g2p", None)).__name__ == "EspeakG2P"
+                        and isinstance(getattr(pipeline, "g2p", None), EspeakG2P)
                     ):
                         # espeak pipelines (es/fr/it/hi/pt) yield no timed
                         # tokens; derive word times from the model's own
@@ -469,12 +546,14 @@ class KokoroV1(BaseModelBackend):
                             result.phonemes,
                             pred_dur,
                             g2p=getattr(pipeline, "g2p", None),
+                            vocab=getattr(model, "vocab", None),
                         )
 
                     yielded = True
-                    yield AudioChunk(
-                        result.audio.numpy(), word_timestamps=word_timestamps
-                    )
+                    audio = result.audio.numpy()
+                    if gain != 1.0:
+                        audio = audio * gain
+                    yield AudioChunk(audio, word_timestamps=word_timestamps)
                 else:
                     logger.warning("No audio in chunk")
 
@@ -524,6 +603,7 @@ class KokoroV1(BaseModelBackend):
         for pipeline in self._pipelines.values():
             del pipeline
         self._pipelines.clear()
+        self._extra_pipelines.clear()
         self._voice_cache.clear()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

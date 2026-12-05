@@ -5,7 +5,27 @@ from importlib.metadata import (
 from pathlib import Path
 
 from dotenv import dotenv_values
+from pydantic import BaseModel
 from pydantic_settings import BaseSettings
+
+
+class ExtraModel(BaseModel):
+    """A separately trained Kokoro model served under one voice name.
+
+    A fine-tune for a language Kokoro does not ship is a whole model, not only a
+    voicepack: it has its own weights, its own voicepack and its own espeak
+    language. Naming the voice is the whole choice, so it cannot be mixed with
+    another voice's tensor.
+    """
+
+    weights: str  # path to a KModel state dict, loaded strictly (see extra_models.py)
+    voice: str  # path to the voicepack (.pt) the model was trained with
+    language: str  # espeak-ng language, e.g. "de"
+    config: str | None = None  # config.json; None means the stock model's
+    # Applied to espeak's output in order, for a model trained on a phoneme set
+    # that differs from espeak's, e.g. {"ʏ": "y"} for a model trained without ʏ
+    phoneme_replacements: dict[str, str] = {}
+    gain_db: float = 0.0  # level correction for this model's output
 
 
 def _read_version() -> str:
@@ -57,6 +77,10 @@ class Settings(BaseSettings):
     model_dir: str = "/app/api/src/models"  # Absolute path in container
     voices_dir: str = "/app/api/src/voices/v1_0"  # Absolute path in container
     model_repo_id: str = "hexgrad/Kokoro-82M"  # silences warnings, picks g2p version; weights only load from model_dir
+    # Extra local models keyed by voice name, as JSON in EXTRA_MODELS, e.g.
+    # {"xx_voice": {"weights": "/w/model.pth", "voice": "/w/voice.pt", "language": "de"}}.
+    # Each loads on first use beside the stock model and unloads with it.
+    extra_models: dict[str, ExtraModel] = {}
 
     # Audio Settings
     default_volume_multiplier: float = 1.0
