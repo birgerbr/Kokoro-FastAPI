@@ -15,6 +15,7 @@ from loguru import logger
 
 from ..core.config import settings
 from ..inference.base import AudioChunk
+from ..inference.extra_models import refuse_mixing
 from ..inference.kokoro_v1 import VOICE_CACHE_SIZE, KokoroV1
 from ..inference.model_manager import (
     ModelManager,
@@ -211,6 +212,7 @@ class TTSService:
                     return voice_name, path
 
             total_weight = 0
+            refuse_mixing(part.split("(")[0].strip() for part in split_voice[0::2])
 
             for voice_index in range(0, len(split_voice), 2):
                 voice_object = split_voice[voice_index]

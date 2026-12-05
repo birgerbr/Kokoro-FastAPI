@@ -611,6 +611,39 @@ Notes:
 The number of voices has little impact on generation speed. Turns shorter than about 2 sentences do slow it down, from extra chunking. The cost is flat and does not grow with text length. Regenerate with `examples/assorted_checks/test_dialogue/`.
 </details>
 
+<details>
+<summary>Extra local models (a fine-tune for another language)</summary>
+
+A Kokoro fine-tune for a language Kokoro does not ship is a whole model: its own weights, its own voicepack, and an espeak-ng language. `EXTRA_MODELS` serves each one under a voice name, beside the stock model. Nothing is downloaded; the files are read from the paths given.
+
+```bash
+EXTRA_MODELS='{
+  "xx_voice": {
+    "weights": "/models/xx/kokoro_weights.pth",
+    "voice": "/models/xx/voice.pt",
+    "language": "de",
+    "phoneme_replacements": {"ʏ": "y"},
+    "gain_db": -6.0
+  }
+}'
+```
+
+| Key | |
+|---|---|
+| `weights` | A KModel state dict (`bert`, `bert_encoder`, `predictor`, `text_encoder`, `decoder`). |
+| `voice` | The voicepack the model was trained with. |
+| `language` | The espeak-ng language its text is phonemized in. Also accepted as a request's `lang_code`. |
+| `phoneme_replacements` | Optional, applied to espeak's output in order: for a model trained with some symbols mapped to others, such as a vocab without `ʏ`. |
+| `gain_db` | Optional level correction for the model's output. |
+| `config` | Optional `config.json`; the stock model's by default. |
+
+- The voice name picks the model: `"voice": "xx_voice"` on any speech endpoint, and it is listed by `/v1/audio/voices`. Its language comes with the model, so a request needs no `lang_code`.
+- It loads on the first request that names it, and unloads with the stock model.
+- It cannot be combined or weighted with another voice (`af_heart+xx_voice` is a 400): its voicepack fits only its own model. `[voice:xx_voice]` tags switch to it like any other voice.
+- `/dev/captioned_speech` gives word times for it from the model's per-phoneme durations, as for the other espeak languages.
+- **The weights are loaded strictly.** A file whose keys do not match the model is refused at load with the reason, rather than loaded with weights left at their initial values. The usual cause is a checkpoint saved by newer torch, whose weight-norm keys are `….parametrizations.weight.original0/1`: rename them to `….weight_g/weight_v` once, offline, before serving it.
+</details>
+
 ### Text Control
 
 <details>

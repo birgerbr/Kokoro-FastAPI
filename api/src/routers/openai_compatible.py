@@ -13,6 +13,7 @@ from loguru import logger
 
 from ..core.config import settings
 from ..inference.base import AudioChunk
+from ..inference.extra_models import refuse_mixing
 from ..inference.voice_manager import get_manager as get_voice_manager
 from ..services.streaming_audio_writer import StreamingAudioWriter
 from ..services.text_processing.text_processor import (
@@ -187,6 +188,10 @@ async def process_and_validate_voices(
             )
 
         voices[voice_index] = name if weight is None else f"{name}({weight})"
+
+    if len(voices) > 1:
+        # an extra model's voice fits only its own model, so it never mixes
+        refuse_mixing(token.split("(")[0] for token in voices[0::2])
 
     return "".join(voices)
 

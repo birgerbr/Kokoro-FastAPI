@@ -39,9 +39,11 @@ def _known_lang_code(value: str) -> str:
     # deferred import, keeps torch out of every schema import
     from kokoro.pipeline import LANG_CODES
 
-    if value not in LANG_CODES:
+    # an extra model's own language, which only its voice speaks
+    extra = {model.language for model in settings.extra_models.values()}
+    if value not in LANG_CODES and value not in extra:
         raise ValueError(
-            f"unsupported lang_code {value!r}, expected one of {sorted(LANG_CODES)}"
+            f"unsupported lang_code {value!r}, expected one of {sorted(set(LANG_CODES) | extra)}"
         )
     return value
 
